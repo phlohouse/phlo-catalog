@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: catalog
+      POSTGRES_PASSWORD: catalog_dev_password
+      POSTGRES_DB: catalog
+    ports:
+      - "54329:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U catalog -d catalog"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  catalog:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://catalog:catalog_dev_password@postgres:5432/catalog
+      CATALOG_HOST: 0.0.0.0
+      CATALOG_PORT: "8085"
+      CATALOG_AUTH_MODE: dev
+    ports:
+      - "8085:8085"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8085/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
