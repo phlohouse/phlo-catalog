@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 use phlo_catalog::build_app;
 use phlo_catalog::config::Config;
+use phlo_catalog::export::{build_yaml_export, render_yaml_export};
 use phlo_catalog::migrations;
 use phlo_catalog::store::postgres::PostgresStore;
 use phlo_catalog::store::CatalogStore;
@@ -31,6 +32,8 @@ enum Command {
     Migrate,
     /// Purge soft-deleted assets older than the configured retention period and exit.
     Purge,
+    /// Export human-owned catalogue metadata (descriptions, owners, tags, terms) as YAML to stdout.
+    ExportYaml,
 }
 
 #[tokio::main]
@@ -67,6 +70,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 retention_days = config.soft_delete_retention_days,
                 "purge complete"
             );
+        }
+        Command::ExportYaml => {
+            let store = PostgresStore::new(pool, config.signal_history_limit);
+            let assets = store.list_all_asset_details().await?;
+            let tags = store.list_tags().await?;
+            let terms = store.list_terms().await?;
+            let yaml = render_yaml_export(&build_yaml_export(&assets, &tags, &terms));
+            print!("{yaml}");
         }
         Command::Serve => {
             let applied = migrations::ensure_current(&pool, &config.release_version, false).await?;

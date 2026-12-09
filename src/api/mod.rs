@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod export;
 pub mod ingest;
 pub mod metadata;
 
@@ -52,7 +53,11 @@ pub fn router(state: AppState) -> Router {
         // Ingestion & bootstrap sync
         .route("/events", post(ingest::ingest_events))
         .route("/sync", post(ingest::bootstrap_sync))
-        .route("/lineage", post(ingest::ingest_openlineage));
+        .route("/lineage", post(ingest::ingest_openlineage))
+        // Exports (OpenMetadata, DataHub, human-metadata YAML)
+        .route("/export/openmetadata", get(export::export_openmetadata))
+        .route("/export/datahub", get(export::export_datahub))
+        .route("/export/yaml", get(export::export_yaml));
 
     Router::new()
         .route("/healthz", get(healthz))
