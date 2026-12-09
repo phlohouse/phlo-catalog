@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod migrations;
 pub mod models;
+pub mod openlineage;
 pub mod store;
 
 use std::sync::Arc;
