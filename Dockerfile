@@ -10,7 +10,7 @@ COPY src ./src
 
 RUN cargo build --release --bin phlo-catalog
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates wget \
     && adduser -D -u 10001 phlo
