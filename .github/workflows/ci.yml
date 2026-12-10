@@ -3,38 +3,79 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  check:
+  test:
+    name: Rust fmt, clippy & tests
     runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:18-alpine
         env:
-          POSTGRES_USER: catalog
-          POSTGRES_PASSWORD: catalog_ci_password
-          POSTGRES_DB: catalog
+          POSTGRES_USER: phlo
+          POSTGRES_PASSWORD: phlo_test_password
+          POSTGRES_DB: phlo_catalog_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U catalog -d catalog"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+          --health-cmd="pg_isready -U phlo -d phlo_catalog_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format check
+      - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: Contract & unit tests
-        run: cargo test --all-targets
-      - name: Live Postgres 18 integration test
+      - name: Unit & contract tests
+        run: cargo test
+      - name: Postgres integration test
         env:
-          DATABASE_URL: postgres://catalog:catalog_ci_password@127.0.0.1:5432/catalog
+          DATABASE_URL: postgres://phlo:phlo_test_password@127.0.0.1:5432/phlo_catalog_test
         run: cargo test --test postgres_integration -- --ignored --nocapture
+
+  container:
+    name: Build & publish OCI image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/phlohouse/phlo-catalog
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=branch
+            type=sha,prefix=sha-
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
