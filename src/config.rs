@@ -63,20 +63,32 @@ fn setting(names: &[&str]) -> Option<String> {
     None
 }
 
+/// The auth mode an explicit setting names, or, with none (or `auto`), the one
+/// the lakehouse's own sign-in implies: hardened once phlo signs people in
+/// (`PHLO_AUTHENTICATION_PROVIDER` names a provider other than `static`),
+/// open development mode otherwise.
+pub fn resolve_auth_mode(explicit: Option<&str>, sign_in_provider: Option<&str>) -> AuthMode {
+    match explicit.map(|v| v.trim().to_lowercase()).as_deref() {
+        Some("hardened" | "strict" | "enabled" | "true" | "1") => AuthMode::Hardened,
+        Some("dev" | "development" | "open" | "disabled" | "false" | "0") => AuthMode::Dev,
+        _ => match sign_in_provider.map(|v| v.trim().to_lowercase()).as_deref() {
+            None | Some("" | "static" | "none" | "off") => AuthMode::Dev,
+            Some(_) => AuthMode::Hardened,
+        },
+    }
+}
+
 impl Config {
     pub fn from_env() -> Self {
-        let auth_mode = match setting(&[
-            "PHLO_CATALOG_AUTH_MODE",
-            "CATALOG_AUTH_MODE",
-            "PHLO_AUTH_MODE",
-        ])
-        .unwrap_or_else(|| "dev".to_string())
-        .to_lowercase()
-        .as_str()
-        {
-            "hardened" | "strict" | "enabled" | "true" | "1" => AuthMode::Hardened,
-            _ => AuthMode::Dev,
-        };
+        let auth_mode = resolve_auth_mode(
+            setting(&[
+                "PHLO_CATALOG_AUTH_MODE",
+                "CATALOG_AUTH_MODE",
+                "PHLO_AUTH_MODE",
+            ])
+            .as_deref(),
+            setting(&["PHLO_AUTHENTICATION_PROVIDER"]).as_deref(),
+        );
 
         let ingest_tokens = setting(&["PHLO_CATALOG_INGEST_TOKENS", "CATALOG_INGEST_TOKENS"])
             .unwrap_or_default()
@@ -188,6 +200,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_mode_follows_phlo_sign_in_unless_set() {
+        assert_eq!(resolve_auth_mode(None, None), AuthMode::Dev);
+        assert_eq!(resolve_auth_mode(None, Some("static")), AuthMode::Dev);
+        assert_eq!(
+            resolve_auth_mode(Some("auto"), Some("jwt")),
+            AuthMode::Hardened
+        );
+        assert_eq!(resolve_auth_mode(None, Some("oidc")), AuthMode::Hardened);
+        assert_eq!(resolve_auth_mode(Some("dev"), Some("jwt")), AuthMode::Dev);
+        assert_eq!(
+            resolve_auth_mode(Some("hardened"), None),
+            AuthMode::Hardened
+        );
+    }
 
     #[test]
     fn missing_database_url_fails_validation() {
