@@ -462,6 +462,26 @@ async fn hardened_auth_rbac_and_ingest_tokens() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
+    // The service token also reads (phlo catalogue export-yaml), but never edits.
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/catalog/assets",
+        None,
+        Some("ingest-tok-123"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/catalog/tags",
+        Some(json!({ "name": "x", "category": "general" })),
+        Some("ingest-tok-123"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
     // Viewer JWT -> 200 on read, 403 on edit
     let viewer_jwt = mint_hs256(secret, "viewer@acme.io", &["catalog.read"]);
     let (status, asset) = send_json(

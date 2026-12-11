@@ -30,7 +30,7 @@ All settings work with either `CATALOG_*` (standalone) or `PHLO_CATALOG_*` (Phlo
 | `DATABASE_URL` | none (required) | PostgreSQL connection string. The service refuses to start without it |
 | `CATALOG_HOST` | `0.0.0.0` | Bind address |
 | `CATALOG_PORT` | `8085` | HTTP port |
-| `CATALOG_AUTH_MODE` | `dev` | `dev` (open) or `hardened` (every request needs a verified token) |
+| `CATALOG_AUTH_MODE` | `auto` | `dev` (open), `hardened` (every request needs a verified token) or `auto`: hardened when `PHLO_AUTHENTICATION_PROVIDER` names a sign-in provider other than `static`, open otherwise |
 | `CATALOG_PROXY_KEY` | none | Key phlo-api signs proxied requests with (HS256, at least 32 characters). phlo-api checks phlo RBAC, then names the allowed action (`catalog.read` or `catalog.edit`) in a short-lived token |
 | `PHLO_JWKS_URL`, `PHLO_JWT_ISSUER`, `PHLO_JWT_AUDIENCE` | none | OIDC settings for callers that reach the catalogue directly; issuer and audience are required with a JWKS URL |
 | `CATALOG_GROUPS_CLAIM` | `groups` | Claim holding an OIDC caller's groups; groups count as roles |
