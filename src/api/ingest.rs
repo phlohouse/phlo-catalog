@@ -125,7 +125,7 @@ pub async fn bootstrap_sync(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<BootstrapSyncRequest>,
-) -> ApiResult<Json<IngestResult>> {
+) -> ApiResult<(StatusCode, Json<IngestResult>)> {
     let caller = state
         .auth
         .authorize(&headers, CatalogAction::Ingest)
@@ -165,7 +165,12 @@ pub async fn bootstrap_sync(
         }
     }
 
-    Ok(Json(result))
+    let status = if result.errors.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::MULTI_STATUS
+    };
+    Ok((status, Json(result)))
 }
 
 /// Canonical OpenLineage v2 RunEvent ingest endpoint (`POST /api/v1/catalog/lineage`).

@@ -65,10 +65,14 @@ fn setting(names: &[&str]) -> Option<String> {
 
 impl Config {
     pub fn from_env() -> Self {
-        let auth_mode = match setting(&["PHLO_CATALOG_AUTH_MODE", "CATALOG_AUTH_MODE"])
-            .unwrap_or_else(|| "dev".to_string())
-            .to_lowercase()
-            .as_str()
+        let auth_mode = match setting(&[
+            "PHLO_CATALOG_AUTH_MODE",
+            "CATALOG_AUTH_MODE",
+            "PHLO_AUTH_MODE",
+        ])
+        .unwrap_or_else(|| "dev".to_string())
+        .to_lowercase()
+        .as_str()
         {
             "hardened" | "strict" | "enabled" | "true" | "1" => AuthMode::Hardened,
             _ => AuthMode::Dev,
@@ -101,8 +105,12 @@ impl Config {
                 "PHLO_AUTH_JWT_AUDIENCE",
                 "JWT_AUDIENCE",
             ]),
-            groups_claim: setting(&["PHLO_CATALOG_GROUPS_CLAIM", "PHLO_AUTH_JWT_GROUPS_CLAIM"])
-                .unwrap_or_else(|| "groups".to_string()),
+            groups_claim: setting(&[
+                "PHLO_CATALOG_GROUPS_CLAIM",
+                "CATALOG_GROUPS_CLAIM",
+                "PHLO_AUTH_JWT_GROUPS_CLAIM",
+            ])
+            .unwrap_or_else(|| "groups".to_string()),
             proxy_key: setting(&["PHLO_CATALOG_PROXY_KEY", "CATALOG_PROXY_KEY"]),
             ingest_tokens,
             dev_subject: setting(&["PHLO_DEV_SUBJECT", "CATALOG_DEV_SUBJECT"])
