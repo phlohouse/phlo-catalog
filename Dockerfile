@@ -1,5 +1,5 @@
 # Multi-stage build for phlo-catalog (amd64 + arm64)
-FROM rust:1.93-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 RUN apk add --no-cache musl-dev
 
