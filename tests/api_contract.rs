@@ -47,14 +47,23 @@ async fn send_json(
 #[derive(Serialize)]
 struct TestClaims {
     sub: String,
-    roles: Vec<String>,
+    actions: Vec<String>,
+    iss: String,
+    aud: String,
     exp: usize,
 }
 
-fn mint_hs256(secret: &str, sub: &str, roles: &[&str]) -> String {
+/// Mints a token the way phlo-api signs a proxied request.
+fn mint_hs256(secret: &str, sub: &str, actions: &[&str]) -> String {
+    mint_with_issuer(secret, sub, actions, "phlo-api")
+}
+
+fn mint_with_issuer(secret: &str, sub: &str, actions: &[&str], iss: &str) -> String {
     let claims = TestClaims {
         sub: sub.to_string(),
-        roles: roles.iter().map(|r| (*r).to_string()).collect(),
+        actions: actions.iter().map(|r| (*r).to_string()).collect(),
+        iss: iss.to_string(),
+        aud: "phlo-catalog".to_string(),
         exp: 4_102_444_800, // year 2100
     };
     encode(
@@ -404,10 +413,10 @@ async fn golden_path_ingest_edit_resurrect_search_and_lineage() {
 
 #[tokio::test]
 async fn hardened_auth_rbac_and_ingest_tokens() {
-    let secret = "super-secret-test-key";
+    let secret = "super-secret-test-key-of-32-chars-or-more";
     let mut cfg = Config::dev_default();
     cfg.auth_mode = AuthMode::Hardened;
-    cfg.jwt_hs256_secret = Some(secret.to_string());
+    cfg.proxy_key = Some(secret.to_string());
     cfg.ingest_tokens = vec!["ingest-tok-123".to_string()];
 
     let store = Arc::new(MemoryStore::new());
@@ -454,7 +463,7 @@ async fn hardened_auth_rbac_and_ingest_tokens() {
     assert_eq!(status, StatusCode::ACCEPTED);
 
     // Viewer JWT -> 200 on read, 403 on edit
-    let viewer_jwt = mint_hs256(secret, "viewer@acme.io", &["viewer"]);
+    let viewer_jwt = mint_hs256(secret, "viewer@acme.io", &["catalog.read"]);
     let (status, asset) = send_json(
         &app,
         Method::GET,
@@ -477,7 +486,7 @@ async fn hardened_auth_rbac_and_ingest_tokens() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // Developer JWT -> 200 on edit, Change.who == JWT sub
-    let dev_jwt = mint_hs256(secret, "alice@acme.io", &["developer"]);
+    let dev_jwt = mint_hs256(secret, "alice@acme.io", &["catalog.read", "catalog.edit"]);
     let (status, _) = send_json(
         &app,
         Method::PATCH,
@@ -498,6 +507,67 @@ async fn hardened_auth_rbac_and_ingest_tokens() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(changes[0]["who"], "alice@acme.io");
+
+    // A token signed with the key but not issued by phlo-api -> 401
+    let forged = mint_with_issuer(secret, "mallory", &["catalog.admin"], "someone-else");
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/catalog/assets",
+        None,
+        Some(&forged),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn dev_mode_records_the_proxy_signed_subject() {
+    let secret = "super-secret-test-key-of-32-chars-or-more";
+    let mut cfg = Config::dev_default();
+    cfg.proxy_key = Some(secret.to_string());
+    let app = build_app(Arc::new(MemoryStore::new()), &cfg);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/catalog/events",
+        Some(json!({
+            "event_type": "catalog.asset.upserted",
+            "data": { "urn": "phlo:acme:gold.users", "kind": "table", "name": "users" }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, asset) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/catalog/assets/by-urn?urn=phlo:acme:gold.users",
+        None,
+        None,
+    )
+    .await;
+    let id = asset["id"].as_str().unwrap();
+    let token = mint_hs256(secret, "bob@acme.io", &["catalog.edit"]);
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/catalog/assets/{id}"),
+        Some(json!({ "description": "Directory" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, changes) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/catalog/changes?urn=phlo:acme:gold.users",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(changes[0]["who"], "bob@acme.io");
 }
 
 #[tokio::test]
@@ -566,4 +636,12 @@ fn migration_steps_have_stable_checksums() {
         assert!(!step.sql.trim().is_empty());
         assert_eq!(step.checksum().len(), 64);
     }
+}
+
+mod scenarios;
+
+#[tokio::test]
+async fn push_and_edit_rules_in_memory() {
+    let app = build_app(Arc::new(MemoryStore::new()), &Config::dev_default());
+    scenarios::push_and_edit_rules(&app, "mem").await;
 }

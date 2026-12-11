@@ -32,16 +32,26 @@ pub fn router(state: AppState) -> Router {
             get(assets::get_asset).patch(assets::patch_asset),
         )
         .route("/assets/{id}/lineage", get(assets::get_lineage))
+        .route(
+            "/edges",
+            post(assets::add_manual_edge).delete(assets::delete_edge),
+        )
         // Metadata entities (terms, tags, owners, changes)
         .route(
             "/terms",
             get(metadata::list_terms).post(metadata::create_term),
         )
         .route("/terms/tree", get(metadata::get_term_tree))
-        .route("/terms/{id}", patch(metadata::patch_term))
+        .route(
+            "/terms/{id}",
+            patch(metadata::patch_term).delete(metadata::delete_term),
+        )
         .route("/terms/{id}/assets", get(metadata::list_term_assets))
         .route("/tags", get(metadata::list_tags).post(metadata::create_tag))
-        .route("/tags/{id}", patch(metadata::patch_tag))
+        .route(
+            "/tags/{id}",
+            patch(metadata::patch_tag).delete(metadata::delete_tag),
+        )
         .route(
             "/owners",
             get(metadata::list_owners)

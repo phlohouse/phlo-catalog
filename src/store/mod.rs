@@ -8,9 +8,9 @@ use uuid::Uuid;
 use crate::error::ApiResult;
 use crate::models::{
     AssetDetail, AssetUpsertedPayload, ChangeRecord, CreateTagRequest, CreateTermRequest,
-    LineageDirection, LineageGraph, LineageRecordedPayload, Owner, PatchAssetRequest,
-    PatchTagRequest, PatchTermRequest, SearchFilter, SearchResponse, SignalRecordedPayload, Tag,
-    Term, UpsertOutcome, UpsertOwnerRequest,
+    LineageDirection, LineageGraph, LineageRecordedPayload, LineageReplacedPayload, Owner,
+    PatchAssetRequest, PatchTagRequest, PatchTermRequest, SearchFilter, SearchResponse,
+    SignalRecordedPayload, Tag, Term, UpsertOutcome, UpsertOwnerRequest,
 };
 
 #[async_trait]
@@ -25,6 +25,22 @@ pub trait CatalogStore: Send + Sync {
     ) -> ApiResult<UpsertOutcome>;
     async fn soft_delete_asset(&self, urn: &str, who: &str) -> ApiResult<bool>;
     async fn record_lineage(&self, payload: &LineageRecordedPayload, who: &str) -> ApiResult<()>;
+    /// Sets the upstreams of one source for a downstream asset; returns how many
+    /// edges were removed.
+    async fn replace_lineage(
+        &self,
+        payload: &LineageReplacedPayload,
+        who: &str,
+    ) -> ApiResult<usize>;
+    async fn delete_lineage(
+        &self,
+        upstream_id: Uuid,
+        downstream_id: Uuid,
+        source: crate::models::LineageSource,
+        who: &str,
+    ) -> ApiResult<bool>;
+    /// Whether any asset, live or soft-deleted, has this URN.
+    async fn urn_known(&self, urn: &str) -> ApiResult<bool>;
     async fn record_signal(&self, payload: &SignalRecordedPayload, who: &str) -> ApiResult<()>;
     async fn list_active_urns_with_prefix(&self, prefix: &str) -> ApiResult<Vec<String>>;
     async fn purge_soft_deleted(&self, retention_days: i64) -> ApiResult<u64>;
@@ -53,6 +69,8 @@ pub trait CatalogStore: Send + Sync {
     async fn list_tags(&self) -> ApiResult<Vec<Tag>>;
     async fn create_tag(&self, req: &CreateTagRequest, who: &str) -> ApiResult<Tag>;
     async fn patch_tag(&self, id: Uuid, req: &PatchTagRequest, who: &str) -> ApiResult<Tag>;
+    /// Removes a tag and its asset assignments.
+    async fn delete_tag(&self, id: Uuid, who: &str) -> ApiResult<bool>;
 
     // Glossary terms
     async fn list_terms(&self) -> ApiResult<Vec<Term>>;
@@ -63,6 +81,9 @@ pub trait CatalogStore: Send + Sync {
     ) -> ApiResult<Vec<crate::models::AssetSummary>>;
     async fn create_term(&self, req: &CreateTermRequest, who: &str) -> ApiResult<Term>;
     async fn patch_term(&self, id: Uuid, req: &PatchTermRequest, who: &str) -> ApiResult<Term>;
+    /// Removes a glossary term, its asset links and references from related
+    /// terms; child terms move to the top level.
+    async fn delete_term(&self, id: Uuid, who: &str) -> ApiResult<bool>;
 
     // Full snapshot helpers for exports (OpenMetadata, DataHub, YAML)
     async fn list_all_asset_details(&self) -> ApiResult<Vec<AssetDetail>>;

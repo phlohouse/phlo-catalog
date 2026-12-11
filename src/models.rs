@@ -4,9 +4,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
+    #[default]
     Table,
     View,
     Model,
@@ -78,6 +79,12 @@ pub struct Annotation {
     pub description: Option<String>,
     pub docs: Option<String>,
     pub links: Vec<AnnotationLink>,
+    /// Column tags a person added; shown alongside the pushed tags.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Column classification a person set; wins over the pushed one.
+    #[serde(default)]
+    pub classification: Option<String>,
     pub updated_by: String,
     pub updated_at: DateTime<Utc>,
 }
@@ -92,10 +99,73 @@ pub struct ColumnView {
     pub human_description: Option<String>,
     pub technical_description: Option<String>,
     pub description_source: DescriptionSource,
+    /// Pushed tags plus the tags people added.
     pub tags: Vec<String>,
+    pub human_tags: Vec<String>,
+    /// The classification people set, else the pushed one.
     pub classification: Option<String>,
+    pub human_classification: Option<String>,
+    pub technical_classification: Option<String>,
+    pub classification_source: DescriptionSource,
     /// Masking policy name only; sample values are never stored or returned.
     pub masked_by: Option<String>,
+}
+
+/// Technical column fields as stored, for [`ColumnView::resolve`].
+pub struct StoredColumnFields<'a> {
+    pub name: &'a str,
+    pub data_type: &'a str,
+    pub nullable: bool,
+    pub ordinal_position: i32,
+    pub description: Option<&'a str>,
+    pub tags: &'a [String],
+    pub classification: Option<&'a str>,
+    pub masked_by: Option<&'a str>,
+}
+
+/// Human column metadata, for [`ColumnView::resolve`].
+#[derive(Debug, Clone, Default)]
+pub struct HumanColumnFields {
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub classification: Option<String>,
+}
+
+impl ColumnView {
+    /// Combines pushed and human column metadata: human description and
+    /// classification win, tags are the union.
+    pub fn resolve(col: StoredColumnFields<'_>, human: Option<&HumanColumnFields>) -> Self {
+        let human_desc = human.and_then(|h| h.description.clone());
+        let (description, description_source) =
+            resolve_description(human_desc.as_deref(), col.description);
+        let human_tags = human.map(|h| h.tags.clone()).unwrap_or_default();
+        let mut tags: Vec<String> = col.tags.to_vec();
+        for t in &human_tags {
+            if !tags.contains(t) {
+                tags.push(t.clone());
+            }
+        }
+        let human_classification = human.and_then(|h| h.classification.clone());
+        let (classification, classification_source) =
+            resolve_description(human_classification.as_deref(), col.classification);
+        Self {
+            name: col.name.to_string(),
+            data_type: col.data_type.to_string(),
+            nullable: col.nullable,
+            ordinal_position: col.ordinal_position,
+            description,
+            human_description: human_desc,
+            technical_description: col.description.map(str::to_string),
+            description_source,
+            tags,
+            human_tags,
+            classification,
+            human_classification,
+            technical_classification: col.classification.map(str::to_string),
+            classification_source,
+            masked_by: col.masked_by.map(str::to_string),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -329,25 +399,51 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Technical asset metadata pushed by phlo or another producer.
+///
+/// Every field other than `urn`, `kind` and `name` is optional: a field that is
+/// absent from the payload leaves the stored value unchanged, so a producer that
+/// only knows part of an asset (for example a transform that has no column list)
+/// never wipes what another producer recorded. Send `"description": null` to
+/// clear a technical description, and `"columns": []` to record that the asset
+/// has no columns.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AssetUpsertedPayload {
     pub urn: String,
     pub kind: AssetKind,
     pub name: String,
-    #[serde(default)]
-    pub namespace: String,
-    #[serde(default)]
-    pub engine: String,
-    #[serde(default)]
-    pub store: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub schema_version: Option<String>,
-    #[serde(default)]
-    pub metadata: Value,
-    #[serde(default)]
-    pub columns: Vec<ColumnUpsert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub schema_version: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<ColumnUpsert>>,
+}
+
+/// Deserializes a field that may be absent, null or set: absent stays `None`
+/// (through `#[serde(default)]`), while null becomes `Some(None)`.
+pub fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +460,51 @@ pub struct LineageRecordedPayload {
 
 fn default_lineage_source() -> LineageSource {
     LineageSource::Phlo
+}
+
+/// One upstream of a [`LineageReplacedPayload`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageUpstream {
+    pub urn: String,
+    #[serde(default)]
+    pub column_map: Option<BTreeMap<String, Vec<String>>>,
+}
+
+/// The complete set of upstreams one producer knows for a downstream asset.
+///
+/// Edges from the same `source` into `downstream_urn` that are not listed are
+/// removed, so a model that drops an input stops showing it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageReplacedPayload {
+    pub downstream_urn: String,
+    #[serde(default = "default_lineage_source")]
+    pub source: LineageSource,
+    #[serde(default)]
+    pub upstreams: Vec<LineageUpstream>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+/// A manual lineage edge added by a person (`catalog.edit`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualEdgeRequest {
+    pub upstream_id: Uuid,
+    pub downstream_id: Uuid,
+    #[serde(default)]
+    pub column_map: Option<BTreeMap<String, Vec<String>>>,
+}
+
+/// Identifies one lineage edge to remove.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteEdgeQuery {
+    pub upstream_id: Uuid,
+    pub downstream_id: Uuid,
+    #[serde(default = "default_manual_source")]
+    pub source: LineageSource,
+}
+
+fn default_manual_source() -> LineageSource {
+    LineageSource::Manual
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +535,8 @@ pub enum CatalogEvent {
     AssetUpserted(AssetUpsertedPayload),
     #[serde(rename = "catalog.lineage.recorded")]
     LineageRecorded(LineageRecordedPayload),
+    #[serde(rename = "catalog.lineage.replaced")]
+    LineageReplaced(LineageReplacedPayload),
     #[serde(rename = "catalog.asset.deleted")]
     AssetDeleted(AssetDeletedPayload),
     #[serde(rename = "catalog.signal.recorded")]
@@ -407,14 +550,28 @@ pub enum EventsRequest {
     Batch { events: Vec<CatalogEvent> },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IngestResult {
     pub accepted: usize,
     pub upserted_assets: usize,
     pub restored_assets: usize,
     pub deleted_assets: usize,
     pub recorded_lineage: usize,
+    #[serde(default)]
+    pub removed_lineage: usize,
     pub recorded_signals: usize,
+    /// Assets created as stand-ins because lineage named them before any push did.
+    #[serde(default)]
+    pub placeholder_assets: usize,
+    /// Events that could not be applied; every other event in the batch was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<IngestError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestError {
+    pub index: usize,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -440,6 +597,12 @@ pub struct ColumnAnnotationPatch {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// Replaces the tags people added to this column (pushed tags stay).
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Sets the human classification; `null` removes it so the pushed one shows.
+    #[serde(default, deserialize_with = "present")]
+    pub classification: Option<Option<String>>,
     #[serde(default)]
     pub docs: Option<String>,
     #[serde(default)]

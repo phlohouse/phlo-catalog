@@ -205,3 +205,29 @@ pub async fn list_changes(
         .await?;
     Ok(Json(changes))
 }
+
+pub async fn delete_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let caller = state.auth.authorize(&headers, CatalogAction::Edit).await?;
+    if state.store.delete_tag(id, &caller.subject).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("tag not found: {id}")))
+    }
+}
+
+pub async fn delete_term(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let caller = state.auth.authorize(&headers, CatalogAction::Edit).await?;
+    if state.store.delete_term(id, &caller.subject).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("term not found: {id}")))
+    }
+}

@@ -140,27 +140,24 @@ pub fn dataset_urn(namespace: &str, name: &str) -> String {
 
 fn dataset_to_asset(ds: &OpenLineageDataset, engine: &str) -> AssetUpsertedPayload {
     let urn = dataset_urn(&ds.namespace, &ds.name);
-    let columns: Vec<ColumnUpsert> = ds
-        .facets
-        .schema
-        .as_ref()
-        .map(|s| {
-            s.fields
-                .iter()
-                .enumerate()
-                .map(|(idx, f)| ColumnUpsert {
-                    name: f.name.clone(),
-                    data_type: f.field_type.clone(),
-                    nullable: true,
-                    ordinal_position: idx as i32,
-                    description: f.description.clone(),
-                    tags: Vec::new(),
-                    classification: None,
-                    masked_by: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // No schema facet means the producer did not say what the columns are, so
+    // the stored column list is left alone.
+    let columns: Option<Vec<ColumnUpsert>> = ds.facets.schema.as_ref().map(|s| {
+        s.fields
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| ColumnUpsert {
+                name: f.name.clone(),
+                data_type: f.field_type.clone(),
+                nullable: true,
+                ordinal_position: idx as i32,
+                description: f.description.clone(),
+                tags: Vec::new(),
+                classification: None,
+                masked_by: None,
+            })
+            .collect()
+    });
 
     let description = ds
         .facets
@@ -172,8 +169,7 @@ fn dataset_to_asset(ds: &OpenLineageDataset, engine: &str) -> AssetUpsertedPaylo
         .facets
         .data_source
         .as_ref()
-        .and_then(|s| s.name.clone().or_else(|| s.uri.clone()))
-        .unwrap_or_default();
+        .and_then(|s| s.name.clone().or_else(|| s.uri.clone()));
 
     let kind = if ds.namespace.starts_with("s3://")
         || ds.namespace.starts_with("gs://")
@@ -188,12 +184,12 @@ fn dataset_to_asset(ds: &OpenLineageDataset, engine: &str) -> AssetUpsertedPaylo
         urn,
         kind,
         name: ds.name.clone(),
-        namespace: ds.namespace.clone(),
-        engine: engine.to_string(),
+        namespace: Some(ds.namespace.clone()),
+        engine: Some(engine.to_string()),
         store,
-        description,
+        description: description.map(Some),
         schema_version: None,
-        metadata: json!({}),
+        metadata: None,
         columns,
     }
 }

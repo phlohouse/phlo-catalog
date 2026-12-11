@@ -8,7 +8,7 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
-use crate::config::{AuthMode, Config};
+use crate::config::{AuthMode, Config, PROXY_AUDIENCE, PROXY_ISSUER};
 use crate::error::{ApiError, ApiResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +74,8 @@ struct JwtClaims {
     actions: Vec<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 struct CachedJwks {
@@ -87,7 +89,8 @@ pub struct Authenticator {
     jwks_url: Option<String>,
     issuer: Option<String>,
     audience: Option<String>,
-    hs256_secret: Option<String>,
+    groups_claim: String,
+    proxy_key: Option<String>,
     ingest_tokens: Vec<String>,
     dev_subject: String,
     http: reqwest::Client,
@@ -101,7 +104,8 @@ impl Authenticator {
             jwks_url: config.jwks_url.clone(),
             issuer: config.jwt_issuer.clone(),
             audience: config.jwt_audience.clone(),
-            hs256_secret: config.jwt_hs256_secret.clone(),
+            groups_claim: config.groups_claim.clone(),
+            proxy_key: config.proxy_key.clone(),
             ingest_tokens: config.ingest_tokens.clone(),
             dev_subject: config.dev_subject.clone(),
             http: reqwest::Client::builder()
@@ -118,8 +122,17 @@ impl Authenticator {
         required: CatalogAction,
     ) -> ApiResult<CallerIdentity> {
         if self.mode == AuthMode::Dev {
+            // Open in dev, but when phlo-api signed the request, history still
+            // names the person who made the edit.
+            let subject = match (extract_bearer(headers), &self.proxy_key) {
+                (Some(token), Some(_)) => self
+                    .verify_proxy_token(token)
+                    .map(|id| id.subject)
+                    .unwrap_or_else(|_| self.dev_subject.clone()),
+                _ => self.dev_subject.clone(),
+            };
             return Ok(CallerIdentity {
-                subject: self.dev_subject.clone(),
+                subject,
                 roles: HashSet::from(["admin".to_string()]),
                 actions: HashSet::from([
                     "catalog.read".to_string(),
@@ -162,52 +175,74 @@ impl Authenticator {
     async fn verify_jwt(&self, token: &str) -> ApiResult<CallerIdentity> {
         let header = decode_header(token)
             .map_err(|e| ApiError::Unauthorized(format!("invalid jwt header: {e}")))?;
+        if header.alg == Algorithm::HS256 {
+            return self.verify_proxy_token(token);
+        }
 
-        let (key, alg) = if let Some(secret) = &self.hs256_secret {
-            if header.alg == Algorithm::HS256 {
-                (
-                    DecodingKey::from_secret(secret.as_bytes()),
-                    Algorithm::HS256,
-                )
-            } else {
-                self.resolve_jwks_key(header.kid.as_deref(), header.alg)
-                    .await?
+        let (key, alg) = self
+            .resolve_jwks_key(header.kid.as_deref(), header.alg)
+            .await?;
+        let (issuer, audience) = match (&self.issuer, &self.audience) {
+            (Some(i), Some(a)) => (i, a),
+            _ => {
+                return Err(ApiError::Unauthorized(
+                    "OIDC issuer and audience are not configured".to_string(),
+                ))
             }
-        } else {
-            self.resolve_jwks_key(header.kid.as_deref(), header.alg)
-                .await?
         };
-
         let mut validation = Validation::new(alg);
-        if let Some(iss) = &self.issuer {
-            validation.set_issuer(&[iss]);
-        }
-        if let Some(aud) = &self.audience {
-            validation.set_audience(&[aud]);
-        } else {
-            validation.validate_aud = false;
-        }
-
+        validation.set_issuer(&[issuer]);
+        validation.set_audience(&[audience]);
         let data = decode::<JwtClaims>(token, &key, &validation)
             .map_err(|e| ApiError::Unauthorized(format!("invalid jwt: {e}")))?;
+        Ok(self.identity_from_claims(data.claims))
+    }
 
-        let mut actions: HashSet<String> = data
-            .claims
+    /// Verifies a token phlo-api signed with the shared proxy key after it
+    /// checked phlo RBAC for the request.
+    fn verify_proxy_token(&self, token: &str) -> ApiResult<CallerIdentity> {
+        let key = self.proxy_key.as_deref().ok_or_else(|| {
+            ApiError::Unauthorized("proxy-signed tokens are not configured".to_string())
+        })?;
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_issuer(&[PROXY_ISSUER]);
+        validation.set_audience(&[PROXY_AUDIENCE]);
+        let data = decode::<JwtClaims>(
+            token,
+            &DecodingKey::from_secret(key.as_bytes()),
+            &validation,
+        )
+        .map_err(|e| ApiError::Unauthorized(format!("invalid proxy token: {e}")))?;
+        Ok(self.identity_from_claims(data.claims))
+    }
+
+    fn identity_from_claims(&self, claims: JwtClaims) -> CallerIdentity {
+        let mut actions: HashSet<String> = claims
             .permissions
             .into_iter()
-            .chain(data.claims.actions)
+            .chain(claims.actions)
             .collect();
-        if let Some(scope) = data.claims.scope {
+        if let Some(scope) = claims.scope {
             for s in scope.split_whitespace() {
                 actions.insert(s.to_string());
             }
         }
-
-        Ok(CallerIdentity {
-            subject: data.claims.sub,
-            roles: data.claims.roles.into_iter().collect(),
+        let mut roles: HashSet<String> = claims.roles.into_iter().collect();
+        // OIDC providers such as Dex name groups, not roles.
+        match claims.extra.get(&self.groups_claim) {
+            Some(serde_json::Value::Array(groups)) => {
+                roles.extend(groups.iter().filter_map(|g| g.as_str().map(str::to_string)))
+            }
+            Some(serde_json::Value::String(group)) => {
+                roles.insert(group.clone());
+            }
+            _ => {}
+        }
+        CallerIdentity {
+            subject: claims.sub,
+            roles,
             actions,
-        })
+        }
     }
 
     async fn resolve_jwks_key(
