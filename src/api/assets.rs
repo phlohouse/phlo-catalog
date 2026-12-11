@@ -1,5 +1,5 @@
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -8,7 +8,8 @@ use crate::api::AppState;
 use crate::auth::CatalogAction;
 use crate::error::{ApiError, ApiResult};
 use crate::models::{
-    AssetDetail, LineageDirection, LineageGraph, PatchAssetRequest, SearchFilter, SearchResponse,
+    AssetDetail, DeleteEdgeQuery, LineageDirection, LineageGraph, LineageRecordedPayload,
+    LineageSource, ManualEdgeRequest, PatchAssetRequest, SearchFilter, SearchResponse,
 };
 
 #[derive(Debug, Deserialize)]
@@ -160,4 +161,70 @@ pub async fn get_lineage(
         )
         .await?;
     Ok(Json(graph))
+}
+
+/// Adds a manual lineage edge between two catalogued assets.
+pub async fn add_manual_edge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ManualEdgeRequest>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let caller = state.auth.authorize(&headers, CatalogAction::Edit).await?;
+    let urn_of = |id: Uuid| {
+        let store = state.store.clone();
+        async move {
+            store
+                .get_asset(id)
+                .await?
+                .map(|a| a.urn)
+                .ok_or_else(|| ApiError::NotFound(format!("asset not found: {id}")))
+        }
+    };
+    if req.upstream_id == req.downstream_id {
+        return Err(ApiError::BadRequest(
+            "an asset cannot be its own upstream".to_string(),
+        ));
+    }
+    let upstream_urn = urn_of(req.upstream_id).await?;
+    let downstream_urn = urn_of(req.downstream_id).await?;
+    state
+        .store
+        .record_lineage(
+            &LineageRecordedPayload {
+                upstream_urn: upstream_urn.clone(),
+                downstream_urn: downstream_urn.clone(),
+                source: LineageSource::Manual,
+                column_map: req.column_map,
+                run_id: None,
+            },
+            &caller.subject,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "upstream_urn": upstream_urn,
+            "downstream_urn": downstream_urn,
+            "source": "manual",
+        })),
+    ))
+}
+
+/// Removes one lineage edge. Edges phlo pushed come back on the next push of
+/// the downstream asset unless the producer stops reporting them.
+pub async fn delete_edge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DeleteEdgeQuery>,
+) -> ApiResult<StatusCode> {
+    let caller = state.auth.authorize(&headers, CatalogAction::Edit).await?;
+    if state
+        .store
+        .delete_lineage(q.upstream_id, q.downstream_id, q.source, &caller.subject)
+        .await?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound("lineage edge not found".to_string()))
+    }
 }

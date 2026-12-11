@@ -41,12 +41,20 @@ impl MigrationStep {
     }
 }
 
-pub const STEPS: &[MigrationStep] = &[MigrationStep {
-    version: 1,
-    name: "initial_catalog",
-    sql: include_str!("../migrations/001_initial_catalog.sql"),
-    offline: false,
-}];
+pub const STEPS: &[MigrationStep] = &[
+    MigrationStep {
+        version: 1,
+        name: "initial_catalog",
+        sql: include_str!("../migrations/001_initial_catalog.sql"),
+        offline: false,
+    },
+    MigrationStep {
+        version: 2,
+        name: "column_human_tags",
+        sql: include_str!("../migrations/002_column_human_tags.sql"),
+        offline: false,
+    },
+];
 
 #[derive(Debug, Error)]
 pub enum MigrationError {

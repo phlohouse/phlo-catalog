@@ -7,12 +7,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+use crate::merge::{plan_upsert, AssetFields, ColumnFields, Existing};
 use crate::models::{
     resolve_description, Annotation, AssetDetail, AssetKind, AssetSummary, AssetUpsertedPayload,
     ChangeRecord, ColumnView, CreateTagRequest, CreateTermRequest, FacetBucket, FacetCounts,
-    LineageDirection, LineageEdge, LineageGraph, LineageNode, LineageRecordedPayload,
-    LineageSource, Owner, OwnerRole, PatchAssetRequest, PatchTagRequest, PatchTermRequest,
-    SearchFilter, SearchResponse, Signal, SignalRecordedPayload, Tag, Term, UpsertOutcome,
+    HumanColumnFields, LineageDirection, LineageEdge, LineageGraph, LineageNode,
+    LineageRecordedPayload, LineageReplacedPayload, LineageSource, LineageUpstream, Owner,
+    OwnerRole, PatchAssetRequest, PatchTagRequest, PatchTermRequest, SearchFilter, SearchResponse,
+    Signal, SignalRecordedPayload, StoredColumnFields, Tag, Term, UpsertOutcome,
     UpsertOwnerRequest,
 };
 use crate::store::CatalogStore;
@@ -106,30 +108,31 @@ impl MemoryStore {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
-        let columns = cols
-            .into_iter()
-            .map(|c| {
-                let c_human = st
-                    .annotations
-                    .get(&(asset.id, c.name.clone()))
-                    .and_then(|a| a.description.clone());
-                let (c_desc, c_src) =
-                    resolve_description(c_human.as_deref(), c.description.as_deref());
-                ColumnView {
-                    name: c.name.clone(),
-                    data_type: c.data_type.clone(),
-                    nullable: c.nullable,
-                    ordinal_position: c.ordinal_position,
-                    description: c_desc,
-                    human_description: c_human,
-                    technical_description: c.description.clone(),
-                    description_source: c_src,
-                    tags: c.tags.clone(),
-                    classification: c.classification.clone(),
-                    masked_by: c.masked_by.clone(),
-                }
-            })
-            .collect();
+        let columns =
+            cols.into_iter()
+                .map(|c| {
+                    let human = st.annotations.get(&(asset.id, c.name.clone())).map(|a| {
+                        HumanColumnFields {
+                            description: a.description.clone(),
+                            tags: a.tags.clone().unwrap_or_default(),
+                            classification: a.classification.clone(),
+                        }
+                    });
+                    ColumnView::resolve(
+                        StoredColumnFields {
+                            name: &c.name,
+                            data_type: &c.data_type,
+                            nullable: c.nullable,
+                            ordinal_position: c.ordinal_position,
+                            description: c.description.as_deref(),
+                            tags: &c.tags,
+                            classification: c.classification.as_deref(),
+                            masked_by: c.masked_by.as_deref(),
+                        },
+                        human.as_ref(),
+                    )
+                })
+                .collect();
 
         let mut owners: Vec<Owner> = st
             .owners
@@ -235,80 +238,118 @@ impl CatalogStore for MemoryStore {
     ) -> ApiResult<UpsertOutcome> {
         let mut st = self.state.write().unwrap();
         let now = Utc::now();
-        let metadata = if payload.metadata.is_null() {
-            json!({})
-        } else {
-            payload.metadata.clone()
-        };
 
-        let (asset_id, restored, action) = if let Some(&id) = st.urn_to_id.get(&payload.urn) {
-            let asset = st.assets.get_mut(&id).unwrap();
-            let was_deleted = asset.deleted_at.is_some();
-            asset.kind = payload.kind;
-            asset.name = payload.name.clone();
-            asset.namespace = payload.namespace.clone();
-            asset.engine = payload.engine.clone();
-            asset.store = payload.store.clone();
-            asset.description = payload.description.clone();
-            asset.schema_version = payload.schema_version.clone();
-            asset.metadata = metadata;
-            asset.deleted_at = None;
-            asset.updated_at = now;
+        let existing = st.urn_to_id.get(&payload.urn).copied().map(|id| {
+            let a = &st.assets[&id];
+            let mut columns: Vec<ColumnFields> = st
+                .columns
+                .iter()
+                .filter(|((aid, _), c)| *aid == id && c.deleted_at.is_none())
+                .map(|(_, c)| ColumnFields {
+                    name: c.name.clone(),
+                    data_type: c.data_type.clone(),
+                    nullable: c.nullable,
+                    ordinal_position: c.ordinal_position,
+                    description: c.description.clone(),
+                    tags: c.tags.clone(),
+                    classification: c.classification.clone(),
+                    masked_by: c.masked_by.clone(),
+                })
+                .collect();
+            columns
+                .sort_by(|x, y| (x.ordinal_position, &x.name).cmp(&(y.ordinal_position, &y.name)));
             (
                 id,
-                was_deleted,
-                if was_deleted { "restored" } else { "upserted" },
-            )
-        } else {
-            let id = Uuid::now_v7();
-            st.urn_to_id.insert(payload.urn.clone(), id);
-            st.assets.insert(
-                id,
-                StoredAsset {
-                    id,
-                    urn: payload.urn.clone(),
-                    kind: payload.kind,
-                    name: payload.name.clone(),
-                    namespace: payload.namespace.clone(),
-                    engine: payload.engine.clone(),
-                    store: payload.store.clone(),
-                    description: payload.description.clone(),
-                    schema_version: payload.schema_version.clone(),
-                    metadata,
-                    created_at: now,
-                    updated_at: now,
-                    deleted_at: None,
+                Existing {
+                    fields: AssetFields {
+                        kind: a.kind,
+                        name: a.name.clone(),
+                        namespace: a.namespace.clone(),
+                        engine: a.engine.clone(),
+                        store: a.store.clone(),
+                        description: a.description.clone(),
+                        schema_version: a.schema_version.clone(),
+                        metadata: a.metadata.clone(),
+                    },
+                    columns,
+                    deleted: a.deleted_at.is_some(),
                 },
-            );
-            (id, false, "created")
+            )
+        });
+
+        let plan = plan_upsert(existing.as_ref().map(|(_, e)| e), payload);
+        let Some(action) = plan.action else {
+            let id = existing.map(|(id, _)| id).unwrap_or_default();
+            return Ok(UpsertOutcome {
+                asset_id: id,
+                restored: false,
+            });
+        };
+        let f = plan.fields;
+
+        let asset_id = match &existing {
+            Some((id, _)) => {
+                let asset = st.assets.get_mut(id).unwrap();
+                asset.kind = f.kind;
+                asset.name = f.name;
+                asset.namespace = f.namespace;
+                asset.engine = f.engine;
+                asset.store = f.store;
+                asset.description = f.description;
+                asset.schema_version = f.schema_version;
+                asset.metadata = f.metadata;
+                asset.deleted_at = None;
+                asset.updated_at = now;
+                *id
+            }
+            None => {
+                let id = Uuid::now_v7();
+                st.urn_to_id.insert(payload.urn.clone(), id);
+                st.assets.insert(
+                    id,
+                    StoredAsset {
+                        id,
+                        urn: payload.urn.clone(),
+                        kind: f.kind,
+                        name: f.name,
+                        namespace: f.namespace,
+                        engine: f.engine,
+                        store: f.store,
+                        description: f.description,
+                        schema_version: f.schema_version,
+                        metadata: f.metadata,
+                        created_at: now,
+                        updated_at: now,
+                        deleted_at: None,
+                    },
+                );
+                id
+            }
         };
 
-        let incoming: HashSet<String> = payload.columns.iter().map(|c| c.name.clone()).collect();
-        for ((aid, cname), col) in st.columns.iter_mut() {
-            if *aid == asset_id && col.deleted_at.is_none() && !incoming.contains(cname) {
-                col.deleted_at = Some(now);
+        if let Some(columns) = plan.columns {
+            let incoming: HashSet<String> = columns.iter().map(|c| c.name.clone()).collect();
+            for ((aid, cname), col) in st.columns.iter_mut() {
+                if *aid == asset_id && col.deleted_at.is_none() && !incoming.contains(cname) {
+                    col.deleted_at = Some(now);
+                }
             }
-        }
-        for (idx, col) in payload.columns.iter().enumerate() {
-            let ord = if col.ordinal_position == 0 {
-                idx as i32
-            } else {
-                col.ordinal_position
-            };
-            st.columns.insert(
-                (asset_id, col.name.clone()),
-                StoredColumn {
-                    name: col.name.clone(),
-                    data_type: col.data_type.clone(),
-                    nullable: col.nullable,
-                    ordinal_position: ord,
-                    description: col.description.clone(),
-                    tags: col.tags.clone(),
-                    classification: col.classification.clone(),
-                    masked_by: col.masked_by.clone(),
-                    deleted_at: None,
-                },
-            );
+            for col in columns {
+                st.columns.insert(
+                    (asset_id, col.name.clone()),
+                    StoredColumn {
+                        name: col.name,
+                        data_type: col.data_type,
+                        nullable: col.nullable,
+                        ordinal_position: col.ordinal_position,
+                        description: col.description,
+                        tags: col.tags,
+                        classification: col.classification,
+                        masked_by: col.masked_by,
+                        deleted_at: None,
+                    },
+                );
+            }
         }
 
         Self::push_change(
@@ -318,16 +359,14 @@ impl CatalogStore for MemoryStore {
             &payload.urn,
             action,
             who,
-            None,
-            Some(json!({
-                "urn": payload.urn,
-                "kind": payload.kind,
-                "schema_version": payload.schema_version,
-                "column_count": payload.columns.len(),
-            })),
+            plan.before,
+            plan.after,
         );
 
-        Ok(UpsertOutcome { asset_id, restored })
+        Ok(UpsertOutcome {
+            asset_id,
+            restored: action == "restored",
+        })
     }
 
     async fn soft_delete_asset(&self, urn: &str, who: &str) -> ApiResult<bool> {
@@ -396,6 +435,122 @@ impl CatalogStore for MemoryStore {
             })),
         );
         Ok(())
+    }
+
+    async fn replace_lineage(
+        &self,
+        payload: &LineageReplacedPayload,
+        who: &str,
+    ) -> ApiResult<usize> {
+        let mut st = self.state.write().unwrap();
+        let downstream_id = *st.urn_to_id.get(&payload.downstream_urn).ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "downstream asset not found: {}",
+                payload.downstream_urn
+            ))
+        })?;
+        let mut wanted: HashMap<Uuid, &LineageUpstream> = HashMap::new();
+        for up in &payload.upstreams {
+            let id = *st.urn_to_id.get(&up.urn).ok_or_else(|| {
+                ApiError::NotFound(format!("upstream asset not found: {}", up.urn))
+            })?;
+            wanted.insert(id, up);
+        }
+        let stale: Vec<(Uuid, Uuid, LineageSource)> = st
+            .lineage
+            .keys()
+            .filter(|(u, d, src)| {
+                *d == downstream_id && *src == payload.source && !wanted.contains_key(u)
+            })
+            .copied()
+            .collect();
+        let existing: HashSet<Uuid> = st
+            .lineage
+            .keys()
+            .filter(|(_, d, src)| *d == downstream_id && *src == payload.source)
+            .map(|(u, _, _)| *u)
+            .collect();
+        let removed_urns: Vec<String> = stale
+            .iter()
+            .filter_map(|(u, _, _)| st.assets.get(u).map(|a| a.urn.clone()))
+            .collect();
+        for key in &stale {
+            st.lineage.remove(key);
+        }
+        let mut added_urns = Vec::new();
+        for (id, up) in &wanted {
+            if !existing.contains(id) {
+                added_urns.push(up.urn.clone());
+            }
+            st.lineage.insert(
+                (*id, downstream_id, payload.source),
+                StoredLineage {
+                    upstream_id: *id,
+                    downstream_id,
+                    source: payload.source,
+                    column_map: up.column_map.clone(),
+                    run_id: payload.run_id.clone(),
+                    recorded_at: Utc::now(),
+                },
+            );
+        }
+        if !removed_urns.is_empty() || !added_urns.is_empty() {
+            added_urns.sort();
+            Self::push_change(
+                &mut st,
+                Some(downstream_id),
+                "lineage",
+                &payload.downstream_urn,
+                "replaced",
+                who,
+                Some(json!({ "removed": removed_urns })),
+                Some(json!({ "added": added_urns, "source": payload.source })),
+            );
+        }
+        Ok(stale.len())
+    }
+
+    async fn delete_lineage(
+        &self,
+        upstream_id: Uuid,
+        downstream_id: Uuid,
+        source: LineageSource,
+        who: &str,
+    ) -> ApiResult<bool> {
+        let mut st = self.state.write().unwrap();
+        if st
+            .lineage
+            .remove(&(upstream_id, downstream_id, source))
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let key = format!(
+            "{}->{}",
+            st.assets
+                .get(&upstream_id)
+                .map(|a| a.urn.as_str())
+                .unwrap_or(""),
+            st.assets
+                .get(&downstream_id)
+                .map(|a| a.urn.as_str())
+                .unwrap_or("")
+        );
+        Self::push_change(
+            &mut st,
+            Some(downstream_id),
+            "lineage",
+            &key,
+            "deleted",
+            who,
+            Some(json!({ "source": source })),
+            None,
+        );
+        Ok(true)
+    }
+
+    async fn urn_known(&self, urn: &str) -> ApiResult<bool> {
+        Ok(self.state.read().unwrap().urn_to_id.contains_key(urn))
     }
 
     async fn record_signal(&self, payload: &SignalRecordedPayload, _who: &str) -> ApiResult<()> {
@@ -876,6 +1031,8 @@ impl CatalogStore for MemoryStore {
                     .links
                     .clone()
                     .unwrap_or_else(|| prev.as_ref().map(|a| a.links.clone()).unwrap_or_default()),
+                tags: None,
+                classification: None,
                 updated_by: who.to_string(),
                 updated_at: Utc::now(),
             };
@@ -911,6 +1068,14 @@ impl CatalogStore for MemoryStore {
                     .links
                     .clone()
                     .unwrap_or_else(|| prev.as_ref().map(|a| a.links.clone()).unwrap_or_default()),
+                tags: col_patch
+                    .tags
+                    .clone()
+                    .or_else(|| prev.as_ref().and_then(|a| a.tags.clone())),
+                classification: match &col_patch.classification {
+                    Some(v) => v.clone().filter(|c| !c.trim().is_empty()),
+                    None => prev.as_ref().and_then(|a| a.classification.clone()),
+                },
                 updated_by: who.to_string(),
                 updated_at: Utc::now(),
             };
@@ -922,8 +1087,14 @@ impl CatalogStore for MemoryStore {
                 &format!("{urn}.{}", col_patch.name),
                 "updated",
                 who,
-                prev.map(|p| json!({ "description": p.description })),
-                Some(json!({ "description": next.description })),
+                prev.map(|p| {
+                    json!({ "description": p.description, "tags": p.tags, "classification": p.classification })
+                }),
+                Some(json!({
+                    "description": next.description,
+                    "tags": next.tags,
+                    "classification": next.classification,
+                })),
             );
         }
 
@@ -1051,6 +1222,54 @@ impl CatalogStore for MemoryStore {
             Some(serde_json::to_value(&updated).unwrap_or_default()),
         );
         Ok(updated)
+    }
+
+    async fn delete_tag(&self, id: Uuid, who: &str) -> ApiResult<bool> {
+        let mut st = self.state.write().unwrap();
+        let Some(tag) = st.tags.remove(&id) else {
+            return Ok(false);
+        };
+        for set in st.asset_tags.values_mut() {
+            set.remove(&id);
+        }
+        Self::push_change(
+            &mut st,
+            None,
+            "tag",
+            &tag.name,
+            "deleted",
+            who,
+            Some(json!({ "name": tag.name, "category": tag.category })),
+            None,
+        );
+        Ok(true)
+    }
+
+    async fn delete_term(&self, id: Uuid, who: &str) -> ApiResult<bool> {
+        let mut st = self.state.write().unwrap();
+        let Some(term) = st.terms.remove(&id) else {
+            return Ok(false);
+        };
+        for set in st.asset_terms.values_mut() {
+            set.remove(&id);
+        }
+        for other in st.terms.values_mut() {
+            if other.parent_id == Some(id) {
+                other.parent_id = None;
+            }
+            other.related_term_ids.retain(|r| *r != id);
+        }
+        Self::push_change(
+            &mut st,
+            None,
+            "term",
+            &term.name,
+            "deleted",
+            who,
+            Some(json!({ "name": term.name, "definition": term.definition })),
+            None,
+        );
+        Ok(true)
     }
 
     async fn list_terms(&self) -> ApiResult<Vec<Term>> {

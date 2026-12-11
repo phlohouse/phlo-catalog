@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 use crate::api::AppState;
 use crate::auth::CatalogAction;
 use crate::error::ApiResult;
-use crate::models::{BootstrapSyncRequest, CatalogEvent, EventsRequest, IngestResult};
+use crate::models::{
+    AssetKind, AssetUpsertedPayload, BootstrapSyncRequest, CatalogEvent, EventsRequest,
+    IngestError, IngestResult,
+};
 use crate::openlineage::{map_run_event, OpenLineageRunEvent};
 
 pub async fn ingest_events(
@@ -27,46 +30,94 @@ pub async fn ingest_events(
 
     let mut result = IngestResult {
         accepted: events.len(),
-        upserted_assets: 0,
-        restored_assets: 0,
-        deleted_assets: 0,
-        recorded_lineage: 0,
-        recorded_signals: 0,
+        ..Default::default()
     };
-
-    for event in events {
-        match event {
-            CatalogEvent::AssetUpserted(payload) => {
-                let outcome = state.store.upsert_asset(&payload, &caller.subject).await?;
-                result.upserted_assets += 1;
-                if outcome.restored {
-                    result.restored_assets += 1;
-                }
-            }
-            CatalogEvent::LineageRecorded(payload) => {
-                state
-                    .store
-                    .record_lineage(&payload, &caller.subject)
-                    .await?;
-                result.recorded_lineage += 1;
-            }
-            CatalogEvent::AssetDeleted(payload) => {
-                if state
-                    .store
-                    .soft_delete_asset(&payload.urn, &caller.subject)
-                    .await?
-                {
-                    result.deleted_assets += 1;
-                }
-            }
-            CatalogEvent::SignalRecorded(payload) => {
-                state.store.record_signal(&payload, &caller.subject).await?;
-                result.recorded_signals += 1;
-            }
+    // Each event stands alone: one that cannot be applied is reported and the
+    // rest of the batch still lands.
+    for (index, event) in events.into_iter().enumerate() {
+        if let Err(err) = apply_event(&state, &caller.subject, event, &mut result).await {
+            result.errors.push(IngestError {
+                index,
+                message: err.to_string(),
+            });
         }
     }
 
-    Ok((StatusCode::ACCEPTED, Json(result)))
+    let status = if result.errors.is_empty() {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::MULTI_STATUS
+    };
+    Ok((status, Json(result)))
+}
+
+async fn apply_event(
+    state: &AppState,
+    who: &str,
+    event: CatalogEvent,
+    result: &mut IngestResult,
+) -> ApiResult<()> {
+    match event {
+        CatalogEvent::AssetUpserted(payload) => {
+            let outcome = state.store.upsert_asset(&payload, who).await?;
+            result.upserted_assets += 1;
+            if outcome.restored {
+                result.restored_assets += 1;
+            }
+        }
+        CatalogEvent::LineageRecorded(payload) => {
+            ensure_asset(state, &payload.upstream_urn, who, result).await?;
+            ensure_asset(state, &payload.downstream_urn, who, result).await?;
+            state.store.record_lineage(&payload, who).await?;
+            result.recorded_lineage += 1;
+        }
+        CatalogEvent::LineageReplaced(payload) => {
+            ensure_asset(state, &payload.downstream_urn, who, result).await?;
+            for up in &payload.upstreams {
+                ensure_asset(state, &up.urn, who, result).await?;
+            }
+            result.removed_lineage += state.store.replace_lineage(&payload, who).await?;
+            result.recorded_lineage += payload.upstreams.len();
+        }
+        CatalogEvent::AssetDeleted(payload) => {
+            if state.store.soft_delete_asset(&payload.urn, who).await? {
+                result.deleted_assets += 1;
+            }
+        }
+        CatalogEvent::SignalRecorded(payload) => {
+            state.store.record_signal(&payload, who).await?;
+            result.recorded_signals += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Creates a stand-in for an asset that lineage names before any push did (a
+/// source URL, a file, an asset outside phlo), so the edge is not lost. A later
+/// push of the real asset fills it in; a soft-deleted asset is left alone.
+async fn ensure_asset(
+    state: &AppState,
+    urn: &str,
+    who: &str,
+    result: &mut IngestResult,
+) -> ApiResult<()> {
+    if state.store.urn_known(urn).await? {
+        return Ok(());
+    }
+    let tail = urn.rsplit(':').next().unwrap_or(urn);
+    let name = tail
+        .rsplit(['/', '.'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(tail);
+    let placeholder = AssetUpsertedPayload {
+        urn: urn.to_string(),
+        kind: AssetKind::Source,
+        name: name.to_string(),
+        ..Default::default()
+    };
+    state.store.upsert_asset(&placeholder, who).await?;
+    result.placeholder_assets += 1;
+    Ok(())
 }
 
 /// Idempotent full-graph sync used by `phlo catalog sync` on first start and after restores.
@@ -79,42 +130,36 @@ pub async fn bootstrap_sync(
         .auth
         .authorize(&headers, CatalogAction::Ingest)
         .await?;
+    let who = caller.subject.as_str();
 
     let mut result = IngestResult {
         accepted: req.assets.len() + req.lineage.len() + req.signals.len(),
-        upserted_assets: 0,
-        restored_assets: 0,
-        deleted_assets: 0,
-        recorded_lineage: 0,
-        recorded_signals: 0,
+        ..Default::default()
     };
 
     let mut seen_urns = HashSet::with_capacity(req.assets.len());
-    for asset in &req.assets {
+    let mut index = 0usize;
+    let mut events: Vec<CatalogEvent> = Vec::new();
+    for asset in req.assets {
         seen_urns.insert(asset.urn.clone());
-        let outcome = state.store.upsert_asset(asset, &caller.subject).await?;
-        result.upserted_assets += 1;
-        if outcome.restored {
-            result.restored_assets += 1;
+        events.push(CatalogEvent::AssetUpserted(asset));
+    }
+    events.extend(req.lineage.into_iter().map(CatalogEvent::LineageRecorded));
+    events.extend(req.signals.into_iter().map(CatalogEvent::SignalRecorded));
+    for event in events {
+        if let Err(err) = apply_event(&state, who, event, &mut result).await {
+            result.errors.push(IngestError {
+                index,
+                message: err.to_string(),
+            });
         }
-    }
-
-    for edge in &req.lineage {
-        state.store.record_lineage(edge, &caller.subject).await?;
-        result.recorded_lineage += 1;
-    }
-
-    for sig in &req.signals {
-        state.store.record_signal(sig, &caller.subject).await?;
-        result.recorded_signals += 1;
+        index += 1;
     }
 
     if req.prune_missing {
         let prefix = req.prune_prefix.as_deref().unwrap_or("phlo:");
         for urn in state.store.list_active_urns_with_prefix(prefix).await? {
-            if !seen_urns.contains(&urn)
-                && state.store.soft_delete_asset(&urn, &caller.subject).await?
-            {
+            if !seen_urns.contains(&urn) && state.store.soft_delete_asset(&urn, who).await? {
                 result.deleted_assets += 1;
             }
         }

@@ -7,13 +7,15 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+use crate::merge::{plan_upsert, AssetFields, ColumnFields, Existing};
 use crate::models::{
     resolve_description, AnnotationLink, AssetDetail, AssetKind, AssetSummary,
     AssetUpsertedPayload, ChangeRecord, ColumnView, CreateTagRequest, CreateTermRequest,
-    FacetBucket, FacetCounts, LineageDirection, LineageEdge, LineageGraph, LineageNode,
-    LineageRecordedPayload, LineageSource, Owner, OwnerRole, PatchAssetRequest, PatchTagRequest,
-    PatchTermRequest, PrincipalType, SearchFilter, SearchResponse, Signal, SignalRecordedPayload,
-    Tag, Term, UpsertOutcome, UpsertOwnerRequest,
+    FacetBucket, FacetCounts, HumanColumnFields, LineageDirection, LineageEdge, LineageGraph,
+    LineageNode, LineageRecordedPayload, LineageReplacedPayload, LineageSource, Owner, OwnerRole,
+    PatchAssetRequest, PatchTagRequest, PatchTermRequest, PrincipalType, SearchFilter,
+    SearchResponse, Signal, SignalRecordedPayload, StoredColumnFields, Tag, Term, UpsertOutcome,
+    UpsertOwnerRequest,
 };
 use crate::store::CatalogStore;
 
@@ -147,7 +149,7 @@ impl PostgresStore {
         }
         if let Some(classification) = &filter.classification {
             qb.push(
-                " AND EXISTS (SELECT 1 FROM catalog.columns c WHERE c.asset_id = a.id AND c.deleted_at IS NULL AND c.classification = ",
+                " AND EXISTS (SELECT 1 FROM catalog.columns c LEFT JOIN catalog.annotations ann ON ann.asset_id = c.asset_id AND ann.column_name = c.name WHERE c.asset_id = a.id AND c.deleted_at IS NULL AND COALESCE(ann.classification, c.classification) = ",
             )
             .push_bind(classification)
             .push(")");
@@ -190,10 +192,13 @@ impl PostgresStore {
                 JOIN catalog.terms tm ON tm.id = atm.term_id
                 WHERE atm.asset_id = ANY($1) GROUP BY tm.name
                 UNION ALL
-                SELECT 'classification', c.classification, COUNT(DISTINCT c.asset_id)::bigint
+                SELECT 'classification', COALESCE(ann.classification, c.classification), COUNT(DISTINCT c.asset_id)::bigint
                 FROM catalog.columns c
-                WHERE c.asset_id = ANY($1) AND c.deleted_at IS NULL AND c.classification IS NOT NULL
-                GROUP BY c.classification
+                LEFT JOIN catalog.annotations ann
+                    ON ann.asset_id = c.asset_id AND ann.column_name = c.name
+                WHERE c.asset_id = ANY($1) AND c.deleted_at IS NULL
+                  AND COALESCE(ann.classification, c.classification) IS NOT NULL
+                GROUP BY COALESCE(ann.classification, c.classification)
                 UNION ALL
                 SELECT 'quality_status', s.status, COUNT(DISTINCT s.asset_id)::bigint
                 FROM catalog.signals_latest s
@@ -254,7 +259,7 @@ impl PostgresStore {
 
         let ann_rows = sqlx::query(
             r#"
-            SELECT column_name, description, docs, links
+            SELECT column_name, description, docs, links, tags, classification
             FROM catalog.annotations
             WHERE asset_id = $1
             "#,
@@ -266,7 +271,7 @@ impl PostgresStore {
         let mut asset_human_desc: Option<String> = None;
         let mut asset_docs: Option<String> = None;
         let mut asset_links: Vec<AnnotationLink> = Vec::new();
-        let mut col_human_descs: HashMap<String, Option<String>> = HashMap::new();
+        let mut col_human: HashMap<String, HumanColumnFields> = HashMap::new();
 
         for ann in ann_rows {
             let col_name: String = ann.get("column_name");
@@ -277,7 +282,16 @@ impl PostgresStore {
                 let links_val: Value = ann.get("links");
                 asset_links = serde_json::from_value(links_val).unwrap_or_default();
             } else {
-                col_human_descs.insert(col_name, desc);
+                col_human.insert(
+                    col_name,
+                    HumanColumnFields {
+                        description: desc,
+                        tags: ann
+                            .get::<Option<Vec<String>>, _>("tags")
+                            .unwrap_or_default(),
+                        classification: ann.get("classification"),
+                    },
+                );
             }
         }
 
@@ -300,22 +314,24 @@ impl PostgresStore {
             .into_iter()
             .map(|r| {
                 let name: String = r.get("name");
+                let data_type: String = r.get("data_type");
                 let tech: Option<String> = r.get("description");
-                let human = col_human_descs.get(&name).cloned().flatten();
-                let (desc, source) = resolve_description(human.as_deref(), tech.as_deref());
-                ColumnView {
-                    name,
-                    data_type: r.get("data_type"),
-                    nullable: r.get("nullable"),
-                    ordinal_position: r.get("ordinal_position"),
-                    description: desc,
-                    human_description: human,
-                    technical_description: tech,
-                    description_source: source,
-                    tags: r.get("tags"),
-                    classification: r.get("classification"),
-                    masked_by: r.get("masked_by"),
-                }
+                let tags: Vec<String> = r.get("tags");
+                let classification: Option<String> = r.get("classification");
+                let masked_by: Option<String> = r.get("masked_by");
+                ColumnView::resolve(
+                    StoredColumnFields {
+                        name: &name,
+                        data_type: &data_type,
+                        nullable: r.get("nullable"),
+                        ordinal_position: r.get("ordinal_position"),
+                        description: tech.as_deref(),
+                        tags: &tags,
+                        classification: classification.as_deref(),
+                        masked_by: masked_by.as_deref(),
+                    },
+                    col_human.get(&name),
+                )
             })
             .collect();
 
@@ -440,57 +456,102 @@ impl CatalogStore for PostgresStore {
     ) -> ApiResult<UpsertOutcome> {
         let mut tx = self.pool.begin().await?;
 
-        let existing =
-            sqlx::query("SELECT id, deleted_at FROM catalog.assets WHERE urn = $1 FOR UPDATE")
-                .bind(&payload.urn)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, name, namespace, engine, store, description, schema_version,
+                   metadata, deleted_at
+            FROM catalog.assets WHERE urn = $1 FOR UPDATE
+            "#,
+        )
+        .bind(&payload.urn)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-        let metadata = if payload.metadata.is_null() {
-            json!({})
-        } else {
-            payload.metadata.clone()
+        let existing = match &row {
+            Some(r) => {
+                let id: Uuid = r.get("id");
+                let kind: String = r.get("kind");
+                let deleted_at: Option<DateTime<Utc>> = r.get("deleted_at");
+                let col_rows = sqlx::query(
+                    r#"
+                    SELECT name, data_type, nullable, ordinal_position, description, tags,
+                           classification, masked_by
+                    FROM catalog.columns
+                    WHERE asset_id = $1 AND deleted_at IS NULL
+                    ORDER BY ordinal_position, name
+                    "#,
+                )
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+                Some((
+                    id,
+                    Existing {
+                        fields: AssetFields {
+                            kind: AssetKind::from_db(&kind),
+                            name: r.get("name"),
+                            namespace: r.get("namespace"),
+                            engine: r.get("engine"),
+                            store: r.get("store"),
+                            description: r.get("description"),
+                            schema_version: r.get("schema_version"),
+                            metadata: r.get("metadata"),
+                        },
+                        columns: col_rows
+                            .iter()
+                            .map(|c| ColumnFields {
+                                name: c.get("name"),
+                                data_type: c.get("data_type"),
+                                nullable: c.get("nullable"),
+                                ordinal_position: c.get("ordinal_position"),
+                                description: c.get("description"),
+                                tags: c.get("tags"),
+                                classification: c.get("classification"),
+                                masked_by: c.get("masked_by"),
+                            })
+                            .collect(),
+                        deleted: deleted_at.is_some(),
+                    },
+                ))
+            }
+            None => None,
         };
 
-        let (asset_id, restored, action) = match existing {
-            Some(row) => {
-                let id: Uuid = row.get("id");
-                let deleted_at: Option<DateTime<Utc>> = row.get("deleted_at");
-                let was_deleted = deleted_at.is_some();
+        let plan = plan_upsert(existing.as_ref().map(|(_, e)| e), payload);
+        let Some(action) = plan.action else {
+            // Nothing changed: write nothing, so history and updated_at stay quiet.
+            tx.rollback().await?;
+            let id = existing.map(|(id, _)| id).unwrap_or_default();
+            return Ok(UpsertOutcome {
+                asset_id: id,
+                restored: false,
+            });
+        };
+        let f = &plan.fields;
 
+        let asset_id = match &existing {
+            Some((id, _)) => {
                 sqlx::query(
                     r#"
                     UPDATE catalog.assets
-                    SET kind = $2,
-                        name = $3,
-                        namespace = $4,
-                        engine = $5,
-                        store = $6,
-                        description = $7,
-                        schema_version = $8,
-                        metadata = $9,
-                        deleted_at = NULL,
-                        updated_at = now()
+                    SET kind = $2, name = $3, namespace = $4, engine = $5, store = $6,
+                        description = $7, schema_version = $8, metadata = $9,
+                        deleted_at = NULL, updated_at = now()
                     WHERE id = $1
                     "#,
                 )
                 .bind(id)
-                .bind(payload.kind.as_str())
-                .bind(&payload.name)
-                .bind(&payload.namespace)
-                .bind(&payload.engine)
-                .bind(&payload.store)
-                .bind(&payload.description)
-                .bind(&payload.schema_version)
-                .bind(&metadata)
+                .bind(f.kind.as_str())
+                .bind(&f.name)
+                .bind(&f.namespace)
+                .bind(&f.engine)
+                .bind(&f.store)
+                .bind(&f.description)
+                .bind(&f.schema_version)
+                .bind(&f.metadata)
                 .execute(&mut *tx)
                 .await?;
-
-                (
-                    id,
-                    was_deleted,
-                    if was_deleted { "restored" } else { "upserted" },
-                )
+                *id
             }
             None => {
                 let id = Uuid::now_v7();
@@ -503,81 +564,64 @@ impl CatalogStore for PostgresStore {
                 )
                 .bind(id)
                 .bind(&payload.urn)
-                .bind(payload.kind.as_str())
-                .bind(&payload.name)
-                .bind(&payload.namespace)
-                .bind(&payload.engine)
-                .bind(&payload.store)
-                .bind(&payload.description)
-                .bind(&payload.schema_version)
-                .bind(&metadata)
+                .bind(f.kind.as_str())
+                .bind(&f.name)
+                .bind(&f.namespace)
+                .bind(&f.engine)
+                .bind(&f.store)
+                .bind(&f.description)
+                .bind(&f.schema_version)
+                .bind(&f.metadata)
                 .execute(&mut *tx)
                 .await?;
-
-                (id, false, "created")
+                id
             }
         };
 
-        // Sync columns: upsert incoming (clearing deleted_at to resurrect dropped columns)
-        // and soft-delete columns no longer present. Never touches catalog.annotations.
-        let mut incoming_names: Vec<String> = Vec::with_capacity(payload.columns.len());
-        for (idx, col) in payload.columns.iter().enumerate() {
-            incoming_names.push(col.name.clone());
-            let ord = if col.ordinal_position == 0 {
-                idx as i32
-            } else {
-                col.ordinal_position
-            };
-
-            sqlx::query(
-                r#"
-                INSERT INTO catalog.columns
-                    (asset_id, name, data_type, nullable, ordinal_position, description, tags, classification, masked_by, deleted_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)
-                ON CONFLICT (asset_id, name) DO UPDATE SET
-                    data_type = EXCLUDED.data_type,
-                    nullable = EXCLUDED.nullable,
-                    ordinal_position = EXCLUDED.ordinal_position,
-                    description = EXCLUDED.description,
-                    tags = EXCLUDED.tags,
-                    classification = EXCLUDED.classification,
-                    masked_by = EXCLUDED.masked_by,
-                    deleted_at = NULL,
-                    updated_at = now()
-                "#,
-            )
-            .bind(asset_id)
-            .bind(&col.name)
-            .bind(&col.data_type)
-            .bind(col.nullable)
-            .bind(ord)
-            .bind(&col.description)
-            .bind(&col.tags)
-            .bind(&col.classification)
-            .bind(&col.masked_by)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        if incoming_names.is_empty() {
-            sqlx::query(
-                "UPDATE catalog.columns SET deleted_at = now(), updated_at = now() WHERE asset_id = $1 AND deleted_at IS NULL",
-            )
-            .bind(asset_id)
-            .execute(&mut *tx)
-            .await?;
-        } else {
+        // Sync columns only when the push carried a column list: upsert incoming
+        // (clearing deleted_at to resurrect dropped columns) and soft-delete the
+        // rest. Never touches catalog.annotations.
+        if let Some(columns) = &plan.columns {
+            let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+            for col in columns {
+                sqlx::query(
+                    r#"
+                    INSERT INTO catalog.columns
+                        (asset_id, name, data_type, nullable, ordinal_position, description, tags, classification, masked_by, deleted_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)
+                    ON CONFLICT (asset_id, name) DO UPDATE SET
+                        data_type = EXCLUDED.data_type,
+                        nullable = EXCLUDED.nullable,
+                        ordinal_position = EXCLUDED.ordinal_position,
+                        description = EXCLUDED.description,
+                        tags = EXCLUDED.tags,
+                        classification = EXCLUDED.classification,
+                        masked_by = EXCLUDED.masked_by,
+                        deleted_at = NULL,
+                        updated_at = now()
+                    "#,
+                )
+                .bind(asset_id)
+                .bind(&col.name)
+                .bind(&col.data_type)
+                .bind(col.nullable)
+                .bind(col.ordinal_position)
+                .bind(&col.description)
+                .bind(&col.tags)
+                .bind(&col.classification)
+                .bind(&col.masked_by)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query(
                 r#"
                 UPDATE catalog.columns
                 SET deleted_at = now(), updated_at = now()
-                WHERE asset_id = $1
-                  AND deleted_at IS NULL
-                  AND NOT (name = ANY($2))
+                WHERE asset_id = $1 AND deleted_at IS NULL AND NOT (name = ANY($2))
                 "#,
             )
             .bind(asset_id)
-            .bind(&incoming_names)
+            .bind(&names)
             .execute(&mut *tx)
             .await?;
         }
@@ -590,18 +634,16 @@ impl CatalogStore for PostgresStore {
             &payload.urn,
             action,
             who,
-            None,
-            Some(json!({
-                "urn": payload.urn,
-                "kind": payload.kind,
-                "schema_version": payload.schema_version,
-                "column_count": payload.columns.len(),
-            })),
+            plan.before,
+            plan.after,
         )
         .await?;
 
         tx.commit().await?;
-        Ok(UpsertOutcome { asset_id, restored })
+        Ok(UpsertOutcome {
+            asset_id,
+            restored: action == "restored",
+        })
     }
 
     async fn soft_delete_asset(&self, urn: &str, who: &str) -> ApiResult<bool> {
@@ -705,6 +747,162 @@ impl CatalogStore for PostgresStore {
 
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn replace_lineage(
+        &self,
+        payload: &LineageReplacedPayload,
+        who: &str,
+    ) -> ApiResult<usize> {
+        let mut tx = self.pool.begin().await?;
+        let downstream_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM catalog.assets WHERE urn = $1")
+                .bind(&payload.downstream_urn)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::NotFound(format!(
+                        "downstream asset not found: {}",
+                        payload.downstream_urn
+                    ))
+                })?;
+
+        let mut upstream_ids = Vec::with_capacity(payload.upstreams.len());
+        for up in &payload.upstreams {
+            let id: Uuid = sqlx::query_scalar("SELECT id FROM catalog.assets WHERE urn = $1")
+                .bind(&up.urn)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::NotFound(format!("upstream asset not found: {}", up.urn))
+                })?;
+            upstream_ids.push(id);
+        }
+
+        let existing: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT upstream_id FROM catalog.lineage WHERE downstream_id = $1 AND source = $2",
+        )
+        .bind(downstream_id)
+        .bind(payload.source.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let removed_urns: Vec<String> = sqlx::query_scalar(
+            r#"
+            WITH gone AS (
+                DELETE FROM catalog.lineage
+                WHERE downstream_id = $1 AND source = $2 AND NOT (upstream_id = ANY($3))
+                RETURNING upstream_id
+            )
+            SELECT a.urn FROM gone JOIN catalog.assets a ON a.id = gone.upstream_id
+            "#,
+        )
+        .bind(downstream_id)
+        .bind(payload.source.as_str())
+        .bind(&upstream_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut added_urns = Vec::new();
+        for (up, id) in payload.upstreams.iter().zip(&upstream_ids) {
+            if !existing.contains(id) {
+                added_urns.push(up.urn.clone());
+            }
+            let col_map = up
+                .column_map
+                .as_ref()
+                .map(|m| serde_json::to_value(m).unwrap_or_else(|_| json!({})))
+                .unwrap_or_else(|| json!({}));
+            sqlx::query(
+                r#"
+                INSERT INTO catalog.lineage
+                    (upstream_id, downstream_id, source, column_map, run_id, recorded_at)
+                VALUES ($1, $2, $3, $4, $5, now())
+                ON CONFLICT (upstream_id, downstream_id, source) DO UPDATE SET
+                    column_map = EXCLUDED.column_map,
+                    run_id = EXCLUDED.run_id,
+                    recorded_at = now()
+                "#,
+            )
+            .bind(id)
+            .bind(downstream_id)
+            .bind(payload.source.as_str())
+            .bind(&col_map)
+            .bind(&payload.run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if !removed_urns.is_empty() || !added_urns.is_empty() {
+            added_urns.sort();
+            Self::record_change_tx(
+                &mut tx,
+                Some(downstream_id),
+                "lineage",
+                &payload.downstream_urn,
+                "replaced",
+                who,
+                Some(json!({ "removed": removed_urns })),
+                Some(json!({ "added": added_urns, "source": payload.source })),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(removed_urns.len())
+    }
+
+    async fn delete_lineage(
+        &self,
+        upstream_id: Uuid,
+        downstream_id: Uuid,
+        source: LineageSource,
+        who: &str,
+    ) -> ApiResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        let key: Option<String> = sqlx::query_scalar(
+            r#"
+            WITH gone AS (
+                DELETE FROM catalog.lineage
+                WHERE upstream_id = $1 AND downstream_id = $2 AND source = $3
+                RETURNING upstream_id, downstream_id
+            )
+            SELECT u.urn || '->' || d.urn
+            FROM gone
+            JOIN catalog.assets u ON u.id = gone.upstream_id
+            JOIN catalog.assets d ON d.id = gone.downstream_id
+            "#,
+        )
+        .bind(upstream_id)
+        .bind(downstream_id)
+        .bind(source.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(key) = key else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        Self::record_change_tx(
+            &mut tx,
+            Some(downstream_id),
+            "lineage",
+            &key,
+            "deleted",
+            who,
+            Some(json!({ "source": source })),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn urn_known(&self, urn: &str) -> ApiResult<bool> {
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM catalog.assets WHERE urn = $1")
+                .bind(urn)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(found.is_some())
     }
 
     async fn record_signal(&self, payload: &SignalRecordedPayload, who: &str) -> ApiResult<()> {
@@ -1185,21 +1383,23 @@ impl CatalogStore for PostgresStore {
 
         for col_patch in &patch.columns {
             let prev = sqlx::query(
-                "SELECT version, description, docs, links FROM catalog.annotations WHERE asset_id = $1 AND column_name = $2",
+                "SELECT version, description, docs, links, tags, classification FROM catalog.annotations WHERE asset_id = $1 AND column_name = $2",
             )
             .bind(id)
             .bind(&col_patch.name)
             .fetch_optional(&mut *tx)
             .await?;
 
-            let (next_ver, prev_desc, prev_docs, prev_links) = match prev {
+            let (next_ver, prev_desc, prev_docs, prev_links, prev_tags, prev_class) = match prev {
                 Some(r) => (
                     r.get::<i32, _>("version") + 1,
                     r.get::<Option<String>, _>("description"),
                     r.get::<Option<String>, _>("docs"),
                     r.get::<Value, _>("links"),
+                    r.get::<Option<Vec<String>>, _>("tags"),
+                    r.get::<Option<String>, _>("classification"),
                 ),
-                None => (1, None, None, json!([])),
+                None => (1, None, None, json!([]), None, None),
             };
 
             let new_desc = col_patch.description.clone().or(prev_desc.clone());
@@ -1209,16 +1409,23 @@ impl CatalogStore for PostgresStore {
                 .as_ref()
                 .map(|l| serde_json::to_value(l).unwrap_or_else(|_| json!([])))
                 .unwrap_or_else(|| prev_links.clone());
+            let new_tags = col_patch.tags.clone().or(prev_tags.clone());
+            let new_class = match &col_patch.classification {
+                Some(v) => v.clone().filter(|c| !c.trim().is_empty()),
+                None => prev_class.clone(),
+            };
 
             sqlx::query(
                 r#"
-                INSERT INTO catalog.annotations (asset_id, column_name, version, description, docs, links, updated_by, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+                INSERT INTO catalog.annotations (asset_id, column_name, version, description, docs, links, tags, classification, updated_by, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
                 ON CONFLICT (asset_id, column_name) DO UPDATE SET
                     version = EXCLUDED.version,
                     description = EXCLUDED.description,
                     docs = EXCLUDED.docs,
                     links = EXCLUDED.links,
+                    tags = EXCLUDED.tags,
+                    classification = EXCLUDED.classification,
                     updated_by = EXCLUDED.updated_by,
                     updated_at = now()
                 "#,
@@ -1229,6 +1436,8 @@ impl CatalogStore for PostgresStore {
             .bind(&new_desc)
             .bind(&new_docs)
             .bind(&new_links)
+            .bind(&new_tags)
+            .bind(&new_class)
             .bind(who)
             .execute(&mut *tx)
             .await?;
@@ -1240,8 +1449,8 @@ impl CatalogStore for PostgresStore {
                 &format!("{urn}.{}", col_patch.name),
                 "updated",
                 who,
-                Some(json!({ "description": prev_desc })),
-                Some(json!({ "description": new_desc })),
+                Some(json!({ "description": prev_desc, "tags": prev_tags, "classification": prev_class })),
+                Some(json!({ "description": new_desc, "tags": new_tags, "classification": new_class })),
             )
             .await?;
         }
@@ -1436,6 +1645,84 @@ impl CatalogStore for PostgresStore {
 
         tx.commit().await?;
         Ok(tag)
+    }
+
+    async fn delete_tag(&self, id: Uuid, who: &str) -> ApiResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        // asset_tags rows go with the tag (ON DELETE CASCADE).
+        let affected: Vec<Uuid> =
+            sqlx::query_scalar("SELECT asset_id FROM catalog.asset_tags WHERE tag_id = $1")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let row = sqlx::query("DELETE FROM catalog.tags WHERE id = $1 RETURNING name, category")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let name: String = row.get("name");
+        let category: String = row.get("category");
+        for asset_id in affected {
+            Self::refresh_search_vector_tx(&mut tx, asset_id).await?;
+        }
+        Self::record_change_tx(
+            &mut tx,
+            None,
+            "tag",
+            &name,
+            "deleted",
+            who,
+            Some(json!({ "name": name, "category": category })),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn delete_term(&self, id: Uuid, who: &str) -> ApiResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        let affected: Vec<Uuid> =
+            sqlx::query_scalar("SELECT asset_id FROM catalog.asset_terms WHERE term_id = $1")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        // Child terms' parent_id is cleared by ON DELETE SET NULL; asset links cascade.
+        let row = sqlx::query("DELETE FROM catalog.terms WHERE id = $1 RETURNING name, definition")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE catalog.terms SET related_term_ids = array_remove(related_term_ids, $1) WHERE $1 = ANY(related_term_ids)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        let name: String = row.get("name");
+        let definition: String = row.get("definition");
+        for asset_id in affected {
+            Self::refresh_search_vector_tx(&mut tx, asset_id).await?;
+        }
+        Self::record_change_tx(
+            &mut tx,
+            None,
+            "term",
+            &name,
+            "deleted",
+            who,
+            Some(json!({ "name": name, "definition": definition })),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn list_terms(&self) -> ApiResult<Vec<Term>> {

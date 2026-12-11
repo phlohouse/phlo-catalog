@@ -48,11 +48,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
     let config = Config::from_env();
+    if let Err(problem) = config.validate() {
+        eprintln!("phlo-catalog: {problem}");
+        std::process::exit(2);
+    }
+    let database_url = config.database_url.clone().unwrap_or_default();
 
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&config.database_url)
+        .connect(&database_url)
         .await?;
 
     match cli.command.unwrap_or(Command::Serve) {

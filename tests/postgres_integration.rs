@@ -18,6 +18,8 @@ use phlo_catalog::config::Config;
 use phlo_catalog::migrations;
 use phlo_catalog::store::postgres::PostgresStore;
 
+mod scenarios;
+
 async fn send_json(
     app: &axum::Router,
     method: Method,
@@ -61,7 +63,8 @@ async fn standalone_postgres_end_to_end() {
     let first = migrations::ensure_current(&pool, "0.1.0-test", false)
         .await
         .expect("initial migration failed");
-    assert_eq!(first, vec![1]);
+    let all_steps: Vec<i32> = migrations::STEPS.iter().map(|s| s.version).collect();
+    assert_eq!(first, all_steps);
 
     let second = migrations::ensure_current(&pool, "0.1.0-test", false)
         .await
@@ -76,7 +79,7 @@ async fn standalone_postgres_end_to_end() {
     .await
     .unwrap()
     .get("cnt");
-    assert_eq!(ledger_count, 1);
+    assert_eq!(ledger_count, phlo_catalog::migrations::STEPS.len() as i64);
 
     let store = Arc::new(PostgresStore::new(pool.clone(), 50));
     let app = build_app(store, &Config::dev_default());
@@ -321,4 +324,8 @@ async fn standalone_postgres_end_to_end() {
         lineage["edges"][0]["upstream_urn"],
         "ext:s3://raw-bucket:events/2026/orders.parquet"
     );
+
+    // Push, lineage and human-metadata rules, against real Postgres.
+    let run = uuid::Uuid::now_v7().simple().to_string();
+    scenarios::push_and_edit_rules(&app, &run).await;
 }
