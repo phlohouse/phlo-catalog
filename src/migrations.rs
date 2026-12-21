@@ -37,7 +37,11 @@ impl MigrationStep {
     pub fn checksum(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.sql.as_bytes());
-        format!("{:x}", hasher.finalize())
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 }
 

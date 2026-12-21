@@ -107,7 +107,7 @@ impl PostgresStore {
         Ok(())
     }
 
-    fn push_search_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, filter: &'a SearchFilter) {
+    fn push_search_filters(qb: &mut QueryBuilder<Postgres>, filter: &SearchFilter) {
         if let Some(q) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             qb.push(" AND (a.search_vector @@ plainto_tsquery('english', ");
             qb.push_bind(q);

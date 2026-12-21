@@ -1,5 +1,5 @@
 # Multi-stage build for phlo-catalog (amd64 + arm64)
-FROM rust:1.93-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 RUN apk add --no-cache musl-dev
 
@@ -10,7 +10,7 @@ COPY src ./src
 
 RUN cargo build --release --locked --bin phlo-catalog
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates wget \
     && adduser -D -u 10001 phlo
