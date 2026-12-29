@@ -260,7 +260,7 @@ pub struct Signal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineageSource {
-    Phlo,
+    phlo,
     Openlineage,
     Manual,
 }
@@ -268,7 +268,7 @@ pub enum LineageSource {
 impl LineageSource {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Phlo => "phlo",
+            Self::phlo => "phlo",
             Self::Openlineage => "openlineage",
             Self::Manual => "manual",
         }
@@ -278,7 +278,7 @@ impl LineageSource {
         match s {
             "openlineage" => Self::Openlineage,
             "manual" => Self::Manual,
-            _ => Self::Phlo,
+            _ => Self::phlo,
         }
     }
 }
@@ -459,7 +459,7 @@ pub struct LineageRecordedPayload {
 }
 
 fn default_lineage_source() -> LineageSource {
-    LineageSource::Phlo
+    LineageSource::phlo
 }
 
 /// One upstream of a [`LineageReplacedPayload`].

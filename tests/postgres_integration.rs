@@ -89,7 +89,7 @@ async fn standalone_postgres_end_to_end() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["status"], "ok");
 
-    // 3. Standalone OpenLineage ingest (zero Phlo concepts)
+    // 3. Standalone OpenLineage ingest (zero phlo concepts)
     let (status, ol) = send_json(
         &app,
         Method::POST,
