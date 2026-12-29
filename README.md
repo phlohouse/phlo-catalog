@@ -1,6 +1,6 @@
 # phlo-catalog
 
-A lightweight, Postgres-backed data catalogue written in Rust (`axum`, `tower`, `sqlx`). Runs standalone with any PostgreSQL database, or integrates into a Phlo lakehouse via `phlo-catalog-plugin`.
+A lightweight, Postgres-backed data catalogue written in Rust (`axum`, `tower`, `sqlx`). Runs standalone with any PostgreSQL database, or integrates into a phlo lakehouse via `phlo-catalog-plugin`.
 
 ## Standalone quickstart
 
@@ -23,7 +23,7 @@ On startup, `phlo-catalog` enables `pg_trgm`, creates the `catalog` schema, and 
 
 ### Configuration
 
-All settings work with either `CATALOG_*` (standalone) or `PHLO_CATALOG_*` (Phlo-integrated) prefixes. Every setting also reads `NAME_FILE`, a path to a file holding the value (Compose secrets), which wins over `NAME`.
+All settings work with either `CATALOG_*` (standalone) or `PHLO_CATALOG_*` (phlo-integrated) prefixes. Every setting also reads `NAME_FILE`, a path to a file holding the value (Compose secrets), which wins over `NAME`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
